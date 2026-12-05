@@ -1,0 +1,13 @@
+/*.zip
+/build/
+/out/
+/dist/
+/.pen-build/
+/.popup-build/
+/.idea/
+/.vscode/
+*.class
+*.dex
+*.log
+.DS_Store
+Thumbs.db
