@@ -1,6 +1,6 @@
 id=oppo_pad4pro_pencil
 name=OPPO & OnePlus Pencil Fix for HyperOS
-version=1.2.1
-versionCode=5
-author=Canary233
+version=1.2.2
+versionCode=6
+author=Hinser_（原作者Canary233）
 description=Enables stylus support on HyperOS for OPPO Pad 4 Pro and OnePlus Pad 2 Pro. Supported pens: OPPO Pencil 2 and OnePlus Pencil Pro.

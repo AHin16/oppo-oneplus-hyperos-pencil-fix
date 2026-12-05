@@ -4,7 +4,7 @@
 
 ## 兼容范围
 
-当前代码仅在 `ro.build.version.incremental` 为 `OS4.0.6.0.XPYCNXM` 时运行。
+模块的系统版本门槛为 HyperOS 4 及以上。脚本优先读取 `ro.mi.os.version.name`，该属性为空时读取 `ro.build.version.incremental`。目前已实测 `OS4.0.6.0.XPYCNXM`，其他构建需分别验证面板模式与刷新率切换。
 
 | 手写笔 | 支持的平板项目号 | 说明 |
 | --- | --- | --- |

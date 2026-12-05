@@ -11,7 +11,21 @@ case "$project" in
     24924|24926) ;;
     *) exit 0 ;;
 esac
-[ "$(getprop ro.build.version.incremental)" = OS4.0.6.0.XPYCNXM ] || exit 0
+hyperos_version=$(getprop ro.mi.os.version.name)
+if [ -z "$hyperos_version" ]; then
+    hyperos_version=$(getprop ro.build.version.incremental)
+fi
+case "$hyperos_version" in
+    OS[0-9]*.[0-9]*) hyperos_version=${hyperos_version#OS} ;;
+    *) exit 0 ;;
+esac
+hyperos_major=${hyperos_version%%.*}
+hyperos_minor=${hyperos_version#*.}
+hyperos_minor=${hyperos_minor%%.*}
+case "$hyperos_major$hyperos_minor" in
+    *[!0-9]*) exit 0 ;;
+esac
+[ "$hyperos_major" -ge 4 ] 2>/dev/null || exit 0
 
 while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
 [ -r "$PRESENT" ] && [ -w "$PEN_MODE" ] || exit 1
