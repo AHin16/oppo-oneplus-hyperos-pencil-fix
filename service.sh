@@ -14,6 +14,7 @@ MODDIR=${MODDIR:-}
 [ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/oppo_pad4pro_pencil
 
 PRESENT=/sys/class/oplus_wireless/pencil/present
+BLE_MAC=/sys/class/oplus_wireless/pencil/ble_mac_addr
 TX_CURRENT=/sys/class/oplus_wireless/pencil/tx_current
 PEN_MODE=/proc/touchpanel/pencil_connected
 INPUTS=/proc/bus/input/devices
@@ -79,6 +80,12 @@ next_connect=0
 docked=0
 dock_hits=0
 undock_hits=0
+battery_oppo=0
+battery_address=
+battery_sample=
+battery_charge_state=
+battery_pending=0
+battery_marker=
 
 switch_mode() {
     result=$(service call SurfaceFlinger 1035 i32 "$1" 2>/dev/null) || return 1
@@ -98,7 +105,95 @@ pen_address() {
          }' "$INPUTS" 2>/dev/null
 }
 
+cancel_battery_toast() {
+    if [ -n "$battery_marker" ]; then
+        rm -f "$battery_marker"
+        battery_marker=
+    fi
+}
+
+notify_docked_battery() {
+    local battery_docked sample tx_current dock_address
+    if [ "$oppo_hid" = 1 ]; then
+        battery_oppo=1
+        battery_address=$address
+    elif [ -n "$address" ]; then
+        battery_oppo=0
+        battery_address=$address
+    fi
+
+    if [ "$battery_oppo" = 1 ]; then
+        case "$present" in
+            0|1) battery_docked=$present ;;
+            *) return 0 ;;
+        esac
+    else
+        sample=
+        case "$present" in
+            0) sample=0 ;;
+            1)
+                tx_current=$(cat "$TX_CURRENT" 2>/dev/null)
+                if [ "$tx_current" -gt 0 ] 2>/dev/null; then sample=1; fi
+                ;;
+        esac
+        if [ "$sample" = "$battery_sample" ]; then
+            case "$sample:$battery_charge_state" in
+                1:*|0:0|0:1) battery_charge_state=$sample ;;
+            esac
+        fi
+        battery_sample=$sample
+        case "$battery_charge_state" in
+            0|1) battery_docked=$battery_charge_state ;;
+            *)
+                [ "$sample" != 1 ] || return 0
+                if [ -n "$address" ]; then
+                    battery_docked=0
+                elif [ "$dock_hits" -ge 5 ]; then
+                    battery_docked=1
+                else
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+
+    if [ "$battery_docked" = 0 ]; then
+        cancel_battery_toast
+        battery_pending=1
+        return 0
+    fi
+    [ "$battery_pending" = 1 ] || return 0
+
+    dock_address=$battery_address
+    if [ "$battery_oppo" = 1 ]; then
+        dock_address=$(sed -n 's/^0x\([[:xdigit:]]\{1,12\}\)_.*/\1/p' "$BLE_MAC" 2>/dev/null)
+        case "$dock_address" in
+            *[1-9a-fA-F]*) ;;
+            *) dock_address=$battery_address ;;
+        esac
+    fi
+    case "$dock_address" in
+        ''|*[!0-9a-fA-F:]*) return 0 ;;
+        *[1-9a-fA-F]*) ;;
+        *) return 0 ;;
+    esac
+
+    battery_marker=$(mktemp "$STATE/battery.XXXXXX") || return 0
+    if ! chmod 0644 "$battery_marker" || ! restorecon "$battery_marker"; then
+        cancel_battery_toast
+        return 0
+    fi
+    battery_pending=0
+    klog 'battery: docked, requesting battery toast'
+    su -Z u:r:shell:s0 2000 -c "CLASSPATH='$jar' exec app_process /system/bin PencilBond battery-toast '$battery_marker' '$dock_address'" \
+        2>&1 | while IFS= read -r line; do
+            log -t OppoPencilBattery "$line" 2>/dev/null
+            log_line "battery: $line"
+        done &
+}
+
 cleanup() {
+    cancel_battery_toast
     if [ "$scan_enabled" = 1 ]; then printf '0\n' > "$PEN_MODE" 2>/dev/null; fi
     if [ -n "$restore_mode" ]; then switch_mode "$restore_mode"; fi
     rm -f "$marker" "$ready" "$jar"
@@ -123,12 +218,12 @@ while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
         fi
     done
 
+    present=$(cat "$PRESENT" 2>/dev/null)
     # ---- dock 状态 ----
     if [ "$oppo_hid" = 1 ]; then
         # OPPO Pad 4 Pro + OPPO Pencil 2：原机这颗 CPS8601 是正常的，沿用 present
-        read -r docked < "$PRESENT" 2>/dev/null || docked=0
-        case "$docked" in
-            0|1) ;;
+        case "$present" in
+            0|1) docked=$present ;;
             *) docked=0 ;;
         esac
         dock_hits=0
@@ -204,7 +299,7 @@ while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
         mv -f "$marker.new" "$marker" 2>/dev/null
     printf 'docked=%s address=%s fw=%s mode=%s scan=%s present=%s penread=%s\n' \
         "$docked" "${address:-none}" "${fw:-unknown}" "${pen_mode:-none}" "$scan_enabled" \
-        "$(cat "$PRESENT" 2>/dev/null)" "$(cat "$PEN_MODE" 2>/dev/null)" > "$status"
+        "$present" "$(cat "$PEN_MODE" 2>/dev/null)" > "$status"
 
     # ---- 维护 GATT 常驻进程 ----
     now=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null || echo 0)
@@ -248,5 +343,6 @@ while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
         printf '0\n' > "$ready"
     fi
 
+    notify_docked_battery
     sleep 2
 done
