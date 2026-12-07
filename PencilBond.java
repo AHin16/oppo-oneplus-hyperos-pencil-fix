@@ -46,6 +46,12 @@ public final class PencilBond {
     private static final byte[] HALL_UNDOCKED = {44, 57, 1, 1};
     private static final Path PRESENT = Path.of("/sys/class/oplus_wireless/pencil/present");
     private static final Path BLE_MAC = Path.of("/sys/class/oplus_wireless/pencil/ble_mac_addr");
+    /** OnePlus Pencil / OPPO Pencil 2 共用 4d45 前缀固件族，按实际读到的版本号决定协议分支。 */
+    private static final String PENCIL_FIRMWARE = "4d45";
+
+    static boolean isPencilName(String name) {
+        return name != null && name.toLowerCase(Locale.ROOT).contains("pencil");
+    }
 
     public static void main(String[] args) {
         try {
@@ -75,13 +81,13 @@ public final class PencilBond {
             return bond(addressedDevice(adapter, address.group(1)), null);
         }
 
-        BluetoothDevice selected = findBondedPencil(adapter, OPPO_NAME);
+        BluetoothDevice selected = findBondedPencilAny(adapter);
         if (selected == null) {
             System.out.println("No bonded OPPO Pencil 2.");
             return 6;
         }
         attributeToShell(selected);
-        if (selected.getBondState() != BluetoothDevice.BOND_BONDED || !OPPO_NAME.equals(selected.getName())) {
+        if (selected.getBondState() != BluetoothDevice.BOND_BONDED || !isPencilName(selected.getName())) {
             System.out.println("Expected a bonded OPPO Pencil 2.");
             return 6;
         }
@@ -104,7 +110,8 @@ public final class PencilBond {
     }
 
     private static BluetoothDevice addressedDevice(BluetoothAdapter adapter, String hexAddress) throws Exception {
-        long address = Long.parseUnsignedLong(hexAddress, 16);
+        String digits = hexAddress.replace(":", "").replace("0x", "").replace("0X", "").trim();
+        long address = Long.parseUnsignedLong(digits, 16);
         if (address == 0 || address > 0xffffffffffffL) {
             throw new IllegalArgumentException("Invalid docked pencil address");
         }
@@ -134,6 +141,16 @@ public final class PencilBond {
         return selected;
     }
 
+    /** 名称里带 Pencil 即认为是笔（OnePlus Pencil / OnePlus Pencil Pro / OPPO Pencil 2 …）。 */
+    private static BluetoothDevice findBondedPencilAny(BluetoothAdapter adapter) {
+        for (BluetoothDevice device : adapter.getBondedDevices()) {
+            if (isPencilName(device.getName())) {
+                return device;
+            }
+        }
+        return null;
+    }
+
     private static int showBattery(Context context, BluetoothAdapter adapter, Path docked, String address)
             throws Exception {
         PowerManager power = context.getSystemService(PowerManager.class);
@@ -143,7 +160,7 @@ public final class PencilBond {
         BluetoothDevice device = addressedDevice(adapter, address);
         for (int attempt = 0; attempt < 16 && Files.exists(docked); attempt++) {
             String name = device.getName();
-            if (name != null && !OPPO_NAME.equals(name) && !ONEPLUS_NAME.equals(name)) {
+            if (!isPencilName(name)) {
                 return 6;
             }
             if (name != null && device.getBondState() == BluetoothDevice.BOND_BONDED) {
@@ -245,7 +262,7 @@ public final class PencilBond {
         }
         BluetoothDevice device;
         if ("-".equals(address)) {
-            device = findBondedPencil(adapter, ONEPLUS_NAME);
+            device = findBondedPencilAny(adapter);
             if (device == null) {
                 return 6;
             }
@@ -253,8 +270,8 @@ public final class PencilBond {
         } else {
             device = addressedDevice(adapter, address);
             String name = device.getName();
-            if (name != null && !ONEPLUS_NAME.equals(name)) {
-                System.out.println("Dock address belongs to a different Bluetooth device.");
+            if (!isPencilName(name)) {
+                System.out.println("Dock address belongs to a different Bluetooth device: " + name);
                 return 6;
             }
             int result = bond(device, marker);
@@ -262,8 +279,8 @@ public final class PencilBond {
                 return result;
             }
         }
-        if (device.getBondState() != BluetoothDevice.BOND_BONDED || !ONEPLUS_NAME.equals(device.getName())) {
-            System.out.println("Expected a bonded OnePlus Pencil Pro.");
+        if (device.getBondState() != BluetoothDevice.BOND_BONDED || !isPencilName(device.getName())) {
+            System.out.println("Expected a bonded pencil, got " + device.getName());
             return 6;
         }
         System.out.println("Pencil ready for GATT. Device name=" + device.getName());
@@ -307,7 +324,7 @@ public final class PencilBond {
 
     private static int probe(Context context, BluetoothDevice device, boolean enable, Path marker,
                              Path ready) throws Exception {
-        VersionProbe probe = new VersionProbe(enable, ready == null ? OPPO_FIRMWARE : ONEPLUS_FIRMWARE);
+        VersionProbe probe = new VersionProbe(enable, ready == null ? OPPO_FIRMWARE : PENCIL_FIRMWARE);
         BluetoothGatt gatt = device.connectGatt(context, false, probe, BluetoothDevice.TRANSPORT_LE);
         if (gatt == null) {
             return 7;
@@ -337,14 +354,14 @@ public final class PencilBond {
                             return 8;
                         }
                         if (docked == 0) {
-                            if (previous == 1 && !probe.writeAndWait(gatt, ENABLE_PENCIL)) {
+                            if (previous != 0 && !probe.writeAndWait(gatt, ENABLE_PENCIL)) {
                                 return 8;
                             }
                             if (probe.disconnected || !Files.exists(marker)) {
                                 return 8;
                             }
-                            Files.writeString(ready, "1\n");
-                            System.out.println("OnePlus Pencil Pro GATT ready");
+                            Files.writeString(ready, "1 " + probe.firmware() + "\n");
+                            System.out.println("Pencil GATT ready, firmware=" + probe.firmware());
                         }
                         previous = docked;
                     }
@@ -376,6 +393,10 @@ public final class PencilBond {
         private final String firmwarePrefix;
         private BluetoothGattCharacteristic command;
         private String firmware;
+
+        String firmware() {
+            return firmware == null ? "" : firmware;
+        }
         private String lastReply;
         private byte[] pending;
         private CountDownLatch writeComplete;
@@ -541,9 +562,13 @@ public final class PencilBond {
         }
 
         private void reportVersion(byte[] value, int offset, int length) {
-            System.out.println("Pen firmware version=" + new String(value, offset, length, StandardCharsets.US_ASCII)
-                    .trim().replaceAll("[^ -~]", "?"));
+            String text = new String(value, offset, length, StandardCharsets.US_ASCII).trim();
+            System.out.println("Pen firmware version=" + text.replaceAll("[^ -~]", "?"));
             firmware = HexFormat.of().formatHex(value, offset, offset + length);
+            // 有的笔返回原始字节 4d 45 04，有的返回可打印字符串 "4D45.04.00.0B"，统一归一成小写十六进制串
+            if (text.matches("[0-9A-Fa-f]{2,4}(\\.[0-9A-Fa-f]{2,4})+")) {
+                firmware = text.replace(".", "").toLowerCase(Locale.ROOT);
+            }
             System.out.println("Firmware version bytes=" + firmware);
             readVersion = true;
         }

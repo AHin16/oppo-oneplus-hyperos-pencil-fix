@@ -1,10 +1,24 @@
 #!/system/bin/sh
+# OPPO / OnePlus Pencil fix for HyperOS on OnePlus Pad 2 Pro (piano)
+# 修复点：
+#   1. 笔名不再写死 "OnePlus Pencil Pro Mouse/Keyboard"，任何名字含 Pencil 的 HID 都接受
+#   2. 固件族按 "4d45" 统一识别（本机笔返回可打印字符串 "4D45.04.00.0B"，旧版按原始字节比对必然失败）
+#   3. 每次 GATT 连上就补发 ENABLE_PENCIL，不再依赖 dock->undock 那一次跳变
+#   4. present / tx_current 读不到或不可信时，用 "笔是否还在 BLE 链路上" 兜底判 dock 状态
+#   5. 固件族 4d4503 -> 面板笔模式 2，其余（4d4504 / OPPO Pencil 2 / OnePlus Pencil）-> 5
 
 set -u
-MODDIR=${0%/*}
+
+MODDIR=${MODDIR:-}
+[ -n "$MODDIR" ] || MODDIR=${0%/*}
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/oppo_pad4pro_pencil
+
 PRESENT=/sys/class/oplus_wireless/pencil/present
-BLE_MAC=/sys/class/oplus_wireless/pencil/ble_mac_addr
+TX_CURRENT=/sys/class/oplus_wireless/pencil/tx_current
 PEN_MODE=/proc/touchpanel/pencil_connected
+INPUTS=/proc/bus/input/devices
+STATE=/data/local/tmp/oppo_pencil_fix
+LOG=$STATE/service.log
 
 project=$(getprop ro.boot.prjname)
 case "$project" in
@@ -12,9 +26,7 @@ case "$project" in
     *) exit 0 ;;
 esac
 hyperos_version=$(getprop ro.mi.os.version.name)
-if [ -z "$hyperos_version" ]; then
-    hyperos_version=$(getprop ro.build.version.incremental)
-fi
+[ -n "$hyperos_version" ] || hyperos_version=$(getprop ro.build.version.incremental)
 case "$hyperos_version" in
     OS[0-9]*.[0-9]*) hyperos_version=${hyperos_version#OS} ;;
     *) exit 0 ;;
@@ -28,208 +40,213 @@ esac
 [ "$hyperos_major" -ge 4 ] 2>/dev/null || exit 0
 
 while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
-[ -r "$PRESENT" ] && [ -w "$PEN_MODE" ] || exit 1
 
-tmpdir=$(mktemp -d /data/local/tmp/oppo-pad4pro-pencil.XXXXXX) || exit 1
-marker="$tmpdir/run"
-marker_new="$tmpdir/run.new"
-ready="$tmpdir/ready"
-jar="$tmpdir/pencil-bond.jar"
+mkdir -p "$STATE" 2>/dev/null || exit 1
+chmod 0755 "$STATE" 2>/dev/null
+log_line() {
+    printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" "$*" >> "$LOG"
+}
+klog() {
+    log -t OppoPencilFix "$*" 2>/dev/null
+    log_line "$*"
+}
+trim_log() {
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 131072 ]; then
+        mv -f "$LOG" "$LOG.old"
+    fi
+}
+
+marker=$STATE/dock
+ready=$STATE/ready
+status=$STATE/status
+jar=/data/local/tmp/pencil-bond.jar
+
+cp -f "$MODDIR/pencil-bond.jar" "$jar" || exit 1
+chmod 0644 "$jar"
+printf '0\n' > "$ready"
+chown 2000:2000 "$ready" 2>/dev/null
+chmod 0644 "$ready"
+printf '0\n' > "$marker"
+chmod 0644 "$marker"
+
 helper=
-helper_target=
+helper_command=
 helper_address=
-address=
-reported=
 restore_mode=
 scan_enabled=0
+pen_mode=
 next_connect=0
-battery_pending=0
-battery_marker=
+docked=0
+dock_hits=0
+undock_hits=0
 
 switch_mode() {
-    result=$(service call SurfaceFlinger 1035 i32 "$1") || return 1
+    result=$(service call SurfaceFlinger 1035 i32 "$1" 2>/dev/null) || return 1
     [ "$result" = 'Result: Parcel(NULL)' ]
 }
 
-restore_display() {
-    [ -n "$restore_mode" ] || return 0
-    if switch_mode "$restore_mode"; then
-        log -t OppoPencilFix "Restored SurfaceFlinger mode $restore_mode"
-        restore_mode=
-    fi
-}
-
-release_pen() {
-    if [ "$scan_enabled" = 1 ]; then
-        if printf '0\n' > "$PEN_MODE"; then
-            scan_enabled=0
-        fi
-    fi
-    restore_display
-}
-
-stop_helper() {
-    rm -f "$marker"
-    reported=
-    if [ -n "$helper" ]; then
-        wait "$helper" || :
-        helper=
-    fi
-    helper_target=
-    helper_address=
+# /proc/bus/input/devices 里名字含 Pencil 的设备的 BLE 地址
+pen_address() {
+    awk 'BEGIN { RS = ""; FS = "\n" }
+         {
+             hit = 0; addr = ""
+             for (i = 1; i <= NF; i++) {
+                 if ($i ~ /^N: Name=/) { if (tolower($i) ~ /pencil/) hit = 1 }
+                 if ($i ~ /^U: Uniq=/) { addr = $i; sub(/^U: Uniq=/, "", addr) }
+             }
+             if (hit && addr != "") { print addr; exit }
+         }' "$INPUTS" 2>/dev/null
 }
 
 cleanup() {
-    if [ -n "$battery_marker" ]; then rm -f "$battery_marker"; fi
-    release_pen
-    stop_helper
-    rm -f "$jar" "$marker_new" "$ready"
-    rmdir "$tmpdir"
+    if [ "$scan_enabled" = 1 ]; then printf '0\n' > "$PEN_MODE" 2>/dev/null; fi
+    if [ -n "$restore_mode" ]; then switch_mode "$restore_mode"; fi
+    rm -f "$marker" "$ready" "$jar"
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT HUP
 
-report_dock_state() {
-    [ "$docked" = 0 ] || [ "$docked" = 1 ] || return 1
-    printf '%s\n' "$docked" > "$marker_new" &&
-        chmod 0644 "$marker_new" &&
-        restorecon "$marker_new" &&
-        mv -f "$marker_new" "$marker" || return 1
-    reported=$docked
-}
-
-read_ble_address() {
-    hex=$(sed -n 's/^0x\([[:xdigit:]]\{1,12\}\)_.*/\1/p' "$BLE_MAC" 2>/dev/null)
-    case "$hex" in
-        *[1-9a-fA-F]*) printf '%s\n' "$hex" ;;
-    esac
-}
-
-notify_docked_battery() {
-    case "$docked" in
-        0)
-            if [ -n "$battery_marker" ]; then rm -f "$battery_marker"; fi
-            battery_marker=
-            battery_pending=1
-            ;;
-        1)
-            [ "$battery_pending" = 1 ] && [ -n "$dock_address" ] || return 0
-            battery_marker=$(mktemp "$tmpdir/battery.XXXXXX") || return 1
-            if ! chmod 0644 "$battery_marker" || ! restorecon "$battery_marker"; then
-                rm -f "$battery_marker"
-                battery_marker=
-                return 1
-            fi
-            battery_pending=0
-            su -Z u:r:shell:s0 2000 -c "CLASSPATH=$jar exec app_process /system/bin PencilBond battery-toast $battery_marker $dock_address" \
-                2>&1 | while IFS= read -r line; do log -t OppoPencilBattery "$line"; done &
-            ;;
-    esac
-}
-
-cp "$MODDIR/pencil-bond.jar" "$jar" || exit 1
-printf '0\n' > "$ready" && chown 2000:2000 "$ready" &&
-    chmod 0711 "$tmpdir" && chmod 0644 "$jar" "$ready" && restorecon -R "$tmpdir" || exit 1
+klog "start project=$project hyperos=$hyperos_version present=$(cat "$PRESENT" 2>/dev/null)"
 
 while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
+    trim_log
+
+    address=$(pen_address)
+
+    # ---- 笔型：OPPO Pencil 2 仍走原来的 present 判据 ----
     oppo_hid=0
-    oneplus_hid=0
     for file in /sys/class/input/input*/name; do
         read -r device 2>/dev/null < "$file" || continue
-        case "$device" in
-            'OPPO Pencil 2') oppo_hid=1 ;;
-            'OnePlus Pencil Pro Mouse'|'OnePlus Pencil Pro Keyboard') oneplus_hid=1 ;;
-        esac
+        if [ "$device" = 'OPPO Pencil 2' ]; then
+            oppo_hid=1
+            break
+        fi
     done
-    read -r docked < "$PRESENT" || docked=unknown
-    dock_address=
-    if [ "$docked" = 1 ]; then dock_address=$(read_ble_address); fi
-    notify_docked_battery || :
-    target=
+
+    # ---- dock 状态 ----
     if [ "$oppo_hid" = 1 ]; then
-        target=oppo
-    elif [ "$project" = 24926 ]; then
-        if [ "$docked" = 1 ]; then
-            if [ -n "$dock_address" ]; then address=$dock_address; fi
-        elif [ -z "$address" ]; then
-            address=$(read_ble_address)
+        # OPPO Pad 4 Pro + OPPO Pencil 2：原机这颗 CPS8601 是正常的，沿用 present
+        read -r docked < "$PRESENT" 2>/dev/null || docked=0
+        case "$docked" in
+            0|1) ;;
+            *) docked=0 ;;
+        esac
+        dock_hits=0
+        undock_hits=0
+    else
+        # OnePlus 笔：这颗 CPS8601 在移植包上 i2c 一直报错（present 会在 0/1 之间抖、tx_current 会在 -1/0/正数之间跳），
+        # 实测：写字时 present 同时出现 0 和 1，tx_current 全为 -1/0。拿它判 dock 会把笔模式中途关掉。
+        # 结论：只用「笔的 HID/BLE 还在不在」当判据 —— 笔连着就视为在使用，断开 5 个循环（约 10s）才算入座。
+        if [ -n "$address" ]; then
+            dock_hits=0
+            undock_hits=$((undock_hits + 1))
+        else
+            undock_hits=0
+            dock_hits=$((dock_hits + 1))
         fi
-        if [ -n "$address" ] || [ "$oneplus_hid" = 1 ]; then
-            target=oneplus
-        fi
-    fi
-
-    if [ "$docked" != 0 ] && [ "$docked" != 1 ]; then target=; fi
-    if [ -n "$helper" ] && { [ "$target" != "$helper_target" ] ||
-        { [ "$target" = oneplus ] && [ "$address" != "$helper_address" ]; }; }; then
-        release_pen
-        stop_helper
-        next_connect=0
-    fi
-    if [ -n "$helper" ] && ! kill -0 "$helper" 2>/dev/null; then
-        stop_helper
-    fi
-    if [ -n "$helper" ] && [ "$docked" != "$reported" ]; then
-        if ! report_dock_state; then
-            release_pen
-            stop_helper
+        if [ "$dock_hits" -ge 5 ]; then
+            docked=1
+        elif [ "$undock_hits" -ge 1 ]; then
+            docked=0
         fi
     fi
 
-    pen_mode=
-    case "$target:$docked" in
-        oppo:0) pen_mode=5 ;;
-        oneplus:0)
-            if [ "$oneplus_hid" = 1 ] && [ -n "$helper" ] && [ "$reported" = 0 ] &&
-                read -r ble_ready < "$ready" && [ "$ble_ready" = 1 ]; then
-                pen_mode=2
-            fi
-            ;;
+    # ---- 固件族 -> 面板笔模式 ----
+    fw=
+    if [ -r "$ready" ]; then
+        read -r ready_flag fw < "$ready" 2>/dev/null || :
+    fi
+    case "$fw" in
+        4d4503*) want_mode=2 ;;
+        *) want_mode=5 ;;
     esac
-    if [ -n "$pen_mode" ]; then
-        active=$(cmd display get-active-mode 0)
+
+    # ---- 120Hz + 面板笔模式 ----
+    if [ "$docked" = 0 ] && { [ "$oppo_hid" = 1 ] || [ -n "$address" ]; }; then
+        active=$(cmd display get-active-mode 0 2>/dev/null)
         case "$active" in
             *'120.00 Hz'*)
-                if [ "$scan_enabled" = 0 ] && printf '%s\n' "$pen_mode" > "$PEN_MODE"; then
-                    scan_enabled=1
-                    log -t OppoPencilFix "Enabled touch panel pen mode $pen_mode"
+                cur=$(cat "$PEN_MODE" 2>/dev/null)
+                if [ "$scan_enabled" = 0 ] || [ "$pen_mode" != "$want_mode" ] ||
+                    [ -z "$cur" ] || [ "$cur" = 0 ]; then
+                    if printf '%s\n' "$want_mode" > "$PEN_MODE"; then
+                        scan_enabled=1
+                        pen_mode=$want_mode
+                        klog "pen mode $want_mode on (fw=${fw:-unknown} address=$address)"
+                    fi
                 fi
                 ;;
             *)
-                current=$restore_mode
-                if [ -z "$current" ]; then
-                    current=$(dumpsys SurfaceFlinger | sed -n 's/^[[:space:]]*activeMode={id=\([0-9][0-9]*\),.*$/\1/p' | head -n 1)
+                if [ -z "$restore_mode" ]; then
+                    restore_mode=$(dumpsys SurfaceFlinger 2>/dev/null |
+                        sed -n 's/^[[:space:]]*activeMode={id=\([0-9][0-9]*\),.*$/\1/p' | head -n 1)
                 fi
-                if [ -n "$current" ] && switch_mode 0; then
-                    restore_mode=$current
-                    log -t OppoPencilFix 'Requested 120 Hz for the pencil'
+                if switch_mode 0; then
+                    klog "requested 120Hz for the pencil (was $restore_mode)"
                 fi
                 ;;
         esac
     else
-        release_pen
+        if [ "$scan_enabled" = 1 ]; then
+            printf '0\n' > "$PEN_MODE" && scan_enabled=0 && pen_mode=
+            klog "pen mode off (docked=$docked address=${address:-none})"
+        fi
+        if [ -n "$restore_mode" ]; then
+            if switch_mode "$restore_mode"; then
+                klog "restored display mode $restore_mode"
+                restore_mode=
+            fi
+        fi
     fi
 
-    command=
-    case "$target:$docked" in
-        oppo:0) [ "$scan_enabled" = 0 ] || command="serve $marker" ;;
-        oneplus:0|oneplus:1) command="serve-oneplus $marker $ready ${address:--}" ;;
-    esac
-    [ -n "$target" ] || next_connect=0
-    read -r uptime unused < /proc/uptime
-    now=${uptime%%.*}
-    if [ -n "$command" ] && [ -z "$helper" ] && [ "$now" -ge "$next_connect" ] &&
-        printf '0\n' > "$ready" && report_dock_state; then
-        su -Z u:r:shell:s0 2000 -c "CLASSPATH=$jar exec app_process /system/bin PencilBond $command" \
-            2>&1 | while IFS= read -r line; do log -t OppoPencilBle "$line"; done &
+    # ---- 同步 dock 状态给 Java 侧 ----
+    printf '%s\n' "$docked" > "$marker.new" 2>/dev/null &&
+        mv -f "$marker.new" "$marker" 2>/dev/null
+    printf 'docked=%s address=%s fw=%s mode=%s scan=%s present=%s penread=%s\n' \
+        "$docked" "${address:-none}" "${fw:-unknown}" "${pen_mode:-none}" "$scan_enabled" \
+        "$(cat "$PRESENT" 2>/dev/null)" "$(cat "$PEN_MODE" 2>/dev/null)" > "$status"
+
+    # ---- 维护 GATT 常驻进程 ----
+    now=$(awk '{ print int($1) }' /proc/uptime 2>/dev/null || echo 0)
+    helper_cmd=
+    if [ "$oppo_hid" = 1 ]; then
+        # OPPO Pencil 2 只需要面板笔模式开着时保持链接（与原逻辑一致）
+        if [ "$scan_enabled" = 1 ]; then
+            helper_cmd="serve $marker"
+        fi
+    elif [ -n "$address" ]; then
+        helper_cmd="serve-oneplus $marker $ready $address"
+    fi
+
+    if [ -n "$helper" ] && { ! kill -0 "$helper" 2>/dev/null ||
+        [ "$helper_cmd" != "$helper_command" ] || [ "$address" != "$helper_address" ]; }; then
+        kill "$helper" 2>/dev/null
+        helper=
+        helper_command=
+        helper_address=
+        next_connect=$((now + 5))
+    fi
+
+    if [ -n "$helper_cmd" ] && [ -z "$helper" ] && [ "$now" -ge "$next_connect" ]; then
+        printf '0\n' > "$ready"
+        chown 2000:2000 "$ready" 2>/dev/null
+        (
+            su -Z u:r:shell:s0 2000 -c "CLASSPATH=$jar exec app_process /system/bin PencilBond $helper_cmd" 2>&1 |
+                while IFS= read -r line; do klog "helper: $line"; done
+        ) &
         helper=$!
-        helper_target=$target
+        helper_command=$helper_cmd
         helper_address=$address
-        next_connect=$((now + 15))
+        klog "helper start: $helper_cmd"
+    elif [ -z "$helper_cmd" ]; then
+        if [ -n "$helper" ]; then
+            kill "$helper" 2>/dev/null
+            helper=
+            helper_command=
+            helper_address=
+        fi
+        printf '0\n' > "$ready"
     fi
-    if [ "$target" = oneplus ] && [ "$scan_enabled" = 0 ]; then
-        sleep 0.2
-    else
-        sleep 2
-    fi
+
+    sleep 2
 done
