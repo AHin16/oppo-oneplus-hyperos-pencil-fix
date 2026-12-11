@@ -73,12 +73,23 @@ public final class PencilBond {
             return serveOnePlus(context, adapter, Path.of(args[1]), Path.of(args[2]), args[3]);
         }
         if ("bond".equals(action)) {
-            Matcher address = Pattern.compile("^0x([a-fA-F0-9]{1,12})_").matcher(Files.readString(BLE_MAC));
-            if (!address.find()) {
+            if (!adapter.isEnabled()) {
+                System.out.println("Bluetooth is off. Turn it on before pairing.");
+                return 2;
+            }
+            String hexAddress = args.length > 1 ? args[1] : null;
+            if (hexAddress == null) {
+                Matcher address = Pattern.compile("^0x([a-fA-F0-9]{1,12})_")
+                        .matcher(Files.readString(BLE_MAC));
+                if (address.find()) {
+                    hexAddress = address.group(1);
+                }
+            }
+            if (hexAddress == null || hexAddress.isEmpty()) {
                 System.out.println("No pencil BLE address. Dock the pencil first.");
                 return 2;
             }
-            return bond(addressedDevice(adapter, address.group(1)), null);
+            return bond(addressedDevice(adapter, hexAddress), null);
         }
 
         BluetoothDevice selected = findBondedPencilAny(adapter);

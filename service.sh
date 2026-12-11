@@ -77,6 +77,10 @@ restore_mode=
 scan_enabled=0
 pen_mode=
 next_connect=0
+pair_pid=
+pair_address=
+paired_address=
+next_pair=0
 docked=0
 dock_hits=0
 undock_hits=0
@@ -103,6 +107,40 @@ pen_address() {
              }
              if (hit && addr != "") { print addr; exit }
          }' "$INPUTS" 2>/dev/null
+}
+
+read_dock_address() {
+    local mac
+    mac=$(sed -n 's/^0[xX]\([[:xdigit:]]\{1,12\}\)_.*/\1/p' "$BLE_MAC" 2>/dev/null | tr 'A-F' 'a-f')
+    case "$mac" in
+        ffffffffffff) ;;
+        *[1-9a-f]*) printf '%s\n' "$mac" ;;
+    esac
+}
+
+pair_docked_pencil() {
+    local dock_address
+    if [ -n "$pair_pid" ]; then
+        if kill -0 "$pair_pid" 2>/dev/null; then return 0; fi
+        if wait "$pair_pid"; then
+            paired_address=$pair_address
+            klog 'pair: BLE pairing confirmed'
+        else
+            klog 'pair: BLE pairing failed'
+        fi
+        pair_pid=
+        next_pair=$((now + 15))
+    fi
+    if [ "$present" = 0 ]; then paired_address=; fi
+    [ "$present" = 1 ] && [ -z "$address" ] && [ "$oppo_hid" = 0 ] &&
+        [ -z "$helper" ] && [ "$now" -ge "$next_pair" ] || return 0
+    dock_address=$(read_dock_address)
+    [ -n "$dock_address" ] && [ "$dock_address" != "$paired_address" ] || return 0
+    pair_address=$dock_address
+    klog 'pair: requesting BLE pairing for the docked pencil'
+    su -Z u:r:shell:s0 2000 -c "CLASSPATH='$jar' exec app_process /system/bin PencilBond bond '$pair_address'" \
+        >> "$LOG" 2>&1 &
+    pair_pid=$!
 }
 
 cancel_battery_toast() {
@@ -194,6 +232,7 @@ notify_docked_battery() {
 
 cleanup() {
     cancel_battery_toast
+    if [ -n "$pair_pid" ]; then kill "$pair_pid" 2>/dev/null; fi
     if [ "$scan_enabled" = 1 ]; then printf '0\n' > "$PEN_MODE" 2>/dev/null; fi
     if [ -n "$restore_mode" ]; then switch_mode "$restore_mode"; fi
     rm -f "$marker" "$ready" "$jar"
@@ -322,7 +361,8 @@ while [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ]; do
         next_connect=$((now + 5))
     fi
 
-    if [ -n "$helper_cmd" ] && [ -z "$helper" ] && [ "$now" -ge "$next_connect" ]; then
+    pair_docked_pencil
+    if [ -n "$helper_cmd" ] && [ -z "$helper" ] && [ -z "$pair_pid" ] && [ "$now" -ge "$next_connect" ]; then
         printf '0\n' > "$ready"
         chown 2000:2000 "$ready" 2>/dev/null
         (
